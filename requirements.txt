@@ -1,0 +1,15 @@
+# Core pipeline
+langgraph>=1.2.6
+instructor>=1.15.3
+openai>=2.44.0
+pydantic>=2.13.4
+
+# Database
+sqlalchemy>=2.0.51
+psycopg2-binary>=2.9.12
+
+# Utilities
+python-dotenv>=1.2.2
+
+# Development / testing (not installed in prod image)
+# pytest>=8.0

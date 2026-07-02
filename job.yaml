@@ -1,0 +1,292 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# k8s/job.yaml
+#
+# Production Kubernetes Job manifest for the Self-Healing Guardrailed ETL
+# Pipeline.
+#
+# Prerequisites
+# ─────────────
+# 1. Build and push the image:
+#      docker build -t <REGISTRY>/etl-pipeline:latest .
+#      docker push <REGISTRY>/etl-pipeline:latest
+#
+# 2. Create the secrets before applying:
+#      kubectl create secret generic etl-db-secret \
+#        --from-literal=POSTGRES_PASSWORD='<password>'
+#
+#      kubectl create secret generic etl-openai-secret \
+#        --from-literal=OPENAI_API_KEY='sk-...'
+#
+# 3. Apply:
+#      kubectl apply -f k8s/job.yaml
+#
+# 4. Tail logs:
+#      kubectl logs -f -l job-name=etl-pipeline-job
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── Namespace ───────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: etl
+  labels:
+    app.kubernetes.io/managed-by: kubectl
+
+---
+# ── ServiceAccount (principle of least privilege) ───────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: etl-pipeline-sa
+  namespace: etl
+  labels:
+    app.kubernetes.io/name: etl-pipeline
+    app.kubernetes.io/component: serviceaccount
+automountServiceAccountToken: false   # we don't need k8s API access
+
+---
+# ── ConfigMap – non-secret runtime configuration ────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: etl-pipeline-config
+  namespace: etl
+  labels:
+    app.kubernetes.io/name: etl-pipeline
+    app.kubernetes.io/component: config
+data:
+  POSTGRES_HOST: "postgres-svc.data.svc.cluster.local"  # adjust to your DB host
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB:   "etl_db"
+  POSTGRES_USER: "etl_user"
+  SQLALCHEMY_ECHO: "0"           # set to "1" for SQL debug logging
+  PYTHONUNBUFFERED: "1"
+
+---
+# ── CronJob wrapping the Job for scheduled execution ─────────────────────────
+# Remove this and use the raw Job below if you need a one-shot run.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: etl-pipeline-cronjob
+  namespace: etl
+  labels:
+    app.kubernetes.io/name: etl-pipeline
+    app.kubernetes.io/component: cronjob
+spec:
+  schedule: "*/15 * * * *"       # every 15 minutes; tune to your S3 event cadence
+  concurrencyPolicy: Forbid       # never run two instances simultaneously
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      # ── Retry policy ──────────────────────────────────────────────────────
+      backoffLimit: 2             # k8s-level retries (distinct from LangGraph retries)
+      activeDeadlineSeconds: 900  # 15-minute hard timeout per Job run
+      ttlSecondsAfterFinished: 86400  # clean up completed Jobs after 24 h
+
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: etl-pipeline
+            app.kubernetes.io/component: job
+          annotations:
+            prometheus.io/scrape: "false"  # flip to "true" if you add a /metrics endpoint
+        spec:
+          serviceAccountName: etl-pipeline-sa
+          restartPolicy: OnFailure   # retry the Pod on non-zero exit
+
+          # ── Init container: wait for PostgreSQL ───────────────────────────
+          initContainers:
+            - name: wait-for-postgres
+              image: busybox:1.36
+              command:
+                - sh
+                - -c
+                - |
+                  echo "Waiting for PostgreSQL at $POSTGRES_HOST:$POSTGRES_PORT …"
+                  until nc -z "$POSTGRES_HOST" "$POSTGRES_PORT"; do
+                    sleep 2
+                  done
+                  echo "PostgreSQL is reachable."
+              env:
+                - name: POSTGRES_HOST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: etl-pipeline-config
+                      key: POSTGRES_HOST
+                - name: POSTGRES_PORT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: etl-pipeline-config
+                      key: POSTGRES_PORT
+              resources:
+                requests:
+                  cpu:    "50m"
+                  memory: "32Mi"
+                limits:
+                  cpu:    "100m"
+                  memory: "64Mi"
+
+          # ── Main ETL container ────────────────────────────────────────────
+          containers:
+            - name: etl-pipeline
+              image: <REGISTRY>/etl-pipeline:latest   # replace with your registry
+              imagePullPolicy: Always
+
+              # Override CMD if you need --dry-run or --record modes:
+              # command: ["python", "/app/src/main.py", "--dry-run"]
+
+              envFrom:
+                - configMapRef:
+                    name: etl-pipeline-config
+
+              env:
+                # Injected from Secrets (never hard-code credentials)
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: etl-db-secret
+                      key: POSTGRES_PASSWORD
+
+                - name: OPENAI_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: etl-openai-secret
+                      key: OPENAI_API_KEY
+
+              # ── Resource requests / limits ─────────────────────────────
+              resources:
+                requests:
+                  cpu:    "250m"
+                  memory: "256Mi"
+                limits:
+                  cpu:    "1000m"
+                  memory: "512Mi"
+
+              # ── Security hardening ─────────────────────────────────────
+              securityContext:
+                runAsNonRoot:             true
+                runAsUser:                1000     # matches etluser in Dockerfile
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem:   true
+                capabilities:
+                  drop: ["ALL"]
+
+              # ── Ephemeral writable scratch space (needed by some deps) ──
+              volumeMounts:
+                - name: tmp-dir
+                  mountPath: /tmp
+
+          volumes:
+            - name: tmp-dir
+              emptyDir: {}
+
+          # ── Scheduling hints ───────────────────────────────────────────
+          affinity:
+            podAntiAffinity:
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  podAffinityTerm:
+                    labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: etl-pipeline
+                    topologyKey: kubernetes.io/hostname
+
+          tolerations:
+            - key: "batch-workload"
+              operator: "Equal"
+              value: "true"
+              effect: "NoSchedule"
+
+---
+# ── One-shot Job (use this instead of CronJob for manual/CI triggered runs) ──
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: etl-pipeline-job
+  namespace: etl
+  labels:
+    app.kubernetes.io/name: etl-pipeline
+    app.kubernetes.io/component: job
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: etl-pipeline
+        app.kubernetes.io/component: job
+    spec:
+      serviceAccountName: etl-pipeline-sa
+      restartPolicy: OnFailure
+
+      initContainers:
+        - name: wait-for-postgres
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z "$POSTGRES_HOST" "$POSTGRES_PORT"; do sleep 2; done
+          env:
+            - name: POSTGRES_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: etl-pipeline-config
+                  key: POSTGRES_HOST
+            - name: POSTGRES_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: etl-pipeline-config
+                  key: POSTGRES_PORT
+          resources:
+            requests: { cpu: "50m",  memory: "32Mi" }
+            limits:   { cpu: "100m", memory: "64Mi" }
+
+      containers:
+        - name: etl-pipeline
+          image: <REGISTRY>/etl-pipeline:latest
+          imagePullPolicy: Always
+
+          envFrom:
+            - configMapRef:
+                name: etl-pipeline-config
+
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: etl-db-secret
+                  key: POSTGRES_PASSWORD
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: etl-openai-secret
+                  key: OPENAI_API_KEY
+
+          resources:
+            requests:
+              cpu:    "250m"
+              memory: "256Mi"
+            limits:
+              cpu:    "1000m"
+              memory: "512Mi"
+
+          securityContext:
+            runAsNonRoot:             true
+            runAsUser:                1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem:   true
+            capabilities:
+              drop: ["ALL"]
+
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp-dir
+          emptyDir: {}
